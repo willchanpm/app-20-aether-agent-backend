@@ -1,8 +1,6 @@
-fastapi
-uvicorn
-langchain
-langchain-openai
-openai
-pydantic
-python-dotenv
-httpx
+fastapi>=0.115,<1
+uvicorn>=0.30,<1
+langchain-openai>=0.3.33,<0.4
+langchain-core>=0.3.78,<0.4
+openai>=1.109,<2
+pydantic>=2.7,<3

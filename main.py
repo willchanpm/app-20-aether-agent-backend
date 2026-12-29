@@ -1,137 +1,102 @@
-from fastapi import FastAPI, Query
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
-from langchain.agents import initialize_agent, AgentType
-from langchain.tools import tool
-from langchain_openai import ChatOpenAI
-from langchain_core.callbacks.base import AsyncCallbackHandler
-from typing import List, Optional, TypedDict
 import asyncio
 import json
+import logging
+import os
 import re
+from typing import List
+
+from fastapi import FastAPI, Query, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+from langchain_core.tools import tool
+from langchain_openai import ChatOpenAI
+from pydantic import BaseModel
 
 app = FastAPI()
+app.add_middleware(CORSMiddleware, allow_origins=[
+    "https://30-in-30-app-20.vercel.app", "http://localhost:3000"
+], allow_methods=["GET"], allow_headers=["*"])
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
 
-@tool
-def search_attractions(city: str, theme: str) -> str:
-    """Finds themed attractions in a city"""
-    prompt = f"List 3-4 real or plausible {theme}-related attractions in {city}. Include a mix of museums, landmarks, and cultural spots. Format as a simple comma-separated list."
-    response = ChatOpenAI(model="gpt-3.5-turbo", temperature=0.7).invoke(prompt)
-    return response.content
+def model():
+    return ChatOpenAI(model=os.getenv("OPENAI_MODEL", "gpt-5.4-mini"),
+                      temperature=None, timeout=90, max_retries=1)
+
 
 @tool
-def check_budget(amount: int, currency: str) -> str:
-    """Checks if the budget is sufficient for a 3-day trip"""
-    prompt = f"As a travel expert, evaluate if {amount} {currency} is sufficient for a 3-day trip, considering average hotel, food, and activity costs. Provide a brief 1-2 sentence assessment."
-    response = ChatOpenAI(model="gpt-3.5-turbo", temperature=0.3).invoke(prompt)
-    return response.content
+async def search_attractions(city: str, theme: str, num_days: int) -> str:
+    """Find real attractions and activities matching travel interests."""
+    reply = await model().ainvoke(
+        f"Suggest real attractions, food and activities in {city} for {num_days} days "
+        f"focused on {theme}. Give three brief options per day, grouped by area.")
+    return reply.content
 
-tools = [search_attractions, check_budget]
-llm = ChatOpenAI(model="gpt-3.5-turbo", temperature=0, streaming=True)
-agent_executor = initialize_agent(tools, llm, agent=AgentType.OPENAI_FUNCTIONS, verbose=True)
 
-class DayActivity(TypedDict):
+@tool
+async def check_budget(amount: float, currency: str, num_days: int, city: str) -> str:
+    """Estimate whether the total trip budget covers local costs."""
+    reply = await model().ainvoke(
+        f"Assess {amount} {currency} for {num_days} days in {city}. Estimate lodging, "
+        "food, activities and local transport. Give a brief daily spending plan.")
+    return reply.content
+
+
+class Day(BaseModel):
     day: int
     activities: List[str]
 
-class Itinerary(TypedDict):
-    title: str
-    days: List[DayActivity]
 
-def parse_itinerary(text: str, destination: str) -> Itinerary:
-    """Parse the agent's response into a structured itinerary"""
-    day_sections = re.split(r'Day \d+:|DAY \d+:', text)
-    if len(day_sections) <= 1:
-        return {
-            "title": f"Trip to {destination}",
-            "days": [{
-                "day": 1,
-                "activities": [text.strip()]
-            }]
-        }
-    
-    days = []
-    for i, section in enumerate(day_sections[1:], 1):
-        activities = [
-            activity.strip()
-            for activity in section.split('\n')
-            if activity.strip() and not activity.lower().startswith(('day', 'morning', 'afternoon', 'evening'))
-        ]
-        days.append({
-            "day": i,
-            "activities": activities
-        })
-    
-    return {
-        "title": f"Trip to {destination}",
-        "days": days
-    }
+class Plan(BaseModel):
+    days: List[Day]
+
+
+def event(kind, **fields):
+    return "data: " + json.dumps(dict(type=kind, **fields)) + "\n\n"
+
+
+async def run_tool(client, function, brief):
+    request = client.bind_tools([function], tool_choice=function.name)
+    response = await request.ainvoke(brief)
+    call, = response.tool_calls
+    if call["name"] != function.name:
+        raise ValueError("Unexpected function")
+    return await function.ainvoke(call["args"])
+
 
 @app.get("/stream-plan")
-async def stream_plan(
-    destination: str = Query(...),
-    dates: str = Query(...),
-    currency: str = Query(...),
-    budget: int = Query(...),
-    interests: List[str] = Query(default=[])
-):
-    theme = ", ".join(interests) if interests else "general"
-    prompt = (
-        f"Plan a {dates}-long trip to {destination} focused on {theme}. "
-        f"Use tools to search attractions and validate the budget of {budget} {currency}. "
-        "Structure your response by days, with a clear 'Day X:' format for each day."
-    )
+async def stream_plan(destination: str, dates: str, currency: str, budget: float,
+                      interests: List[str] = Query(default=[])):
+    duration = re.search(r"(\d+)\s*(day|week)", dates, re.I)
+    if not duration:
+        raise HTTPException(422, "Specify a duration in days or weeks")
+    count = int(duration[1]) * (7 if duration[2].lower() == "week" else 1)
+    if not 1 <= count <= 31:
+        raise HTTPException(422, "Choose 1 to 31 days")
+    brief = (f"Destination: {destination}. Dates: {dates}. Duration: {count} days. "
+             f"Total budget: {budget} {currency}. Interests: {', '.join(interests) or 'general'}.")
 
-    async def event_stream():
+    async def stream():
         try:
-            async for event in agent_executor.astream_events({"input": prompt}, version="v1"):
-                kind = event.get("event")
+            yield event("thought", content=f"Finding attractions and checking your budget in {destination}…")
+            client = model()
+            attractions, assessment = await asyncio.gather(
+                run_tool(client, search_attractions, brief),
+                run_tool(client, check_budget, brief))
+            yield event("thought", content=assessment)
+            yield event("thought", content=f"Organising your {count} days by neighbourhood…")
+            planner = client.with_structured_output(Plan, method="json_schema", strict=True)
+            plan = await planner.ainvoke(
+                f"{brief} Plan exactly {count} days numbered from 1. Include at least two "
+                "specific activities per day, meals, transport and estimated costs. "
+                f"Use these suggestions: {attractions}. Respect this budget analysis: {assessment}")
+            if ([d.day for d in plan.days] != list(range(1, count + 1))
+                    or any(len(d.activities) < 2 for d in plan.days)):
+                raise ValueError("Incomplete itinerary")
+            yield event("final", payload={"title": f"Trip to {destination}", **plan.model_dump()})
+            yield event("done")
+        except Exception as exc:
+            logging.error("Planner failed (%s, HTTP %s)", type(exc).__name__, getattr(exc, "status_code", None))
+            yield event("error", content="Unable to complete this itinerary. Please retry.")
 
-                if kind == "on_chain_start":
-                    agent_input = event.get("data", {}).get("input", "")
-                    message = f"🤔 Agent thinking: {agent_input}"
-                    yield f"data: {json.dumps({'type': 'thought', 'content': message})}\n\n"
-
-                elif kind == "on_tool_start":
-                    tool_name = event.get("name", "unknown_tool")
-                    tool_input = event.get("data", {}).get("input", {})
-                    message = f"🔧 Starting tool `{tool_name}` with inputs: {tool_input}"
-                    yield f"data: {json.dumps({'type': 'thought', 'content': message})}\n\n"
-
-                elif kind == "on_tool_end":
-                    tool_name = event.get("name", "unknown_tool")
-                    tool_output = event.get("data", {}).get("output", "")
-                    message = f"✅ Done with tool `{tool_name}`. Output: {tool_output}"
-                    yield f"data: {json.dumps({'type': 'thought', 'content': message})}\n\n"
-
-                elif kind == "on_chat_model_stream":
-                    chunk = event.get("data", {}).get("chunk")
-                    if chunk and hasattr(chunk, "content"):
-                        yield f"data: {json.dumps({'type': 'narration', 'content': chunk.content})}\n\n"
-
-                elif kind == "on_chain_end":
-                    output = event.get("data", {}).get("output", {}).get("output")
-                    if output:
-                        match = re.search(r"trip to ([^.]+)", prompt)
-                        dest = match.group(1) if match else "your destination"
-                        itinerary = parse_itinerary(output, dest)
-                        yield f"data: {json.dumps({'type': 'final', 'payload': itinerary})}\n\n"
-                        yield f"data: {json.dumps({'type': 'status', 'content': '✅ Trip planning complete!'})}\n\n"
-                        yield f"data: {json.dumps({'type': 'done'})}\n\n"
-        finally:
-            # Ensure connection is flushed and closed
-            yield "event: done\ndata: \n\n"
-            print("🛑 Stream closed by finally block")
-
-    return StreamingResponse(
-        event_stream(),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "Connection": "keep-alive"}
-    )
+    return StreamingResponse(stream(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
